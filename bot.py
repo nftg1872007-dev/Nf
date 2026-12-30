@@ -356,6 +356,10 @@ def esc_url(v) -> str:
     return html.escape(str(v), quote=True)
 
 
+def unesc(v) -> str:
+    return html.unescape(str(v))
+
+
 def fmt_duration(seconds: float) -> str:
     s = max(0, int(seconds))
     if s < 60:
@@ -432,6 +436,19 @@ def _tv_login_url(r: CheckResult) -> str:
     if url:
         return url
     return "https://www.netflix.com/tv"
+
+
+def _netflix_id_line(r: CheckResult) -> str:
+    """Return only NetflixId=... for clean card output."""
+    parsed = auto_parse_cookies(r.cookie or "")
+    nfid = parsed.get("NetflixId", "")
+    if not nfid:
+        m = re.search(r"NetflixId=([^;\s]+)", r.cookie or "")
+        if m:
+            nfid = m.group(1)
+    if not nfid:
+        nfid = _nftoken_of(r)
+    return f"NetflixId={nfid}" if nfid else ""
 
 
 def progress_text(job: CheckJob) -> str:
@@ -542,42 +559,35 @@ def format_hit(r: CheckResult) -> str:
     lines = [
         f"{icon} <b>{esc(r.status)}</b>  •  {badge}",
         "━━━━━━━━━━━━━━━━━━━━━━━━━━━",
-        f"📧 <code>{esc(r.email)}</code>",
+        f"📧 {esc(unesc(r.email))}",
         f"🌍 {esc(cd)}",
     ]
     if r.owner_name not in ("N/A", "", "Unknown"):
-        lines.append(f"👤 {esc(r.owner_name)}")
+        lines.append(f"👤 {esc(unesc(r.owner_name))}")
     if r.plan and r.plan not in ("UNKNOWN", "N/A", "Unknown"):
         lines.append(f"🎬 Plan: <b>{esc(r.plan)}</b>")
-    if r.price not in ("Unknown", "N/A", ""):
-        nxt = (
-            f"  ·  next {esc(r.next_billing)}"
-            if r.next_billing not in ("Unknown", "N/A", "")
-            else ""
-        )
-        lines.append(f"💳 Price: <b>{esc(r.price)}</b>{nxt}")
     if r.video_quality not in ("N/A", ""):
         lines.append(f"📺 Quality: <b>{esc(r.video_quality)}</b> × {esc(r.screens)} screens")
     if r.profiles:
         plural = "profile" if r.profiles == 1 else "profiles"
         pnames = ""
         if r.profile_names and r.profile_names != "N/A":
-            pnames = f": <i>{esc(r.profile_names[:70])}</i>"
+            pnames = f": <i>{esc(unesc(r.profile_names[:70]))}</i>"
         lines.append(f"👥 {r.profiles} {plural}{pnames}")
     if r.extra_members:
         lines.append(f"➕ Extra members: {r.extra_members}")
     if r.card_display not in ("N/A", ""):
-        lines.append(f"🏦 Payment: {esc(r.card_display)}")
+        lines.append(f"🏦 Payment: {esc(unesc(r.card_display))}")
     if r.member_since not in ("Unknown", "N/A", ""):
-        lines.append(f"🗓 Member since: {esc(r.member_since)}")
+        lines.append(f"🗓 Member since: {esc(unesc(r.member_since))}")
     if r.member_status and r.member_status != "N/A":
-        lines.append(f"📌 Status: <code>{esc(r.member_status)}</code>")
+        lines.append(f"📌 Status: {esc(r.member_status)}")
 
-    cookie_str = r.cookie or ""
-    if cookie_str:
-        c = cookie_str[:1800]
+    nfid_line = _netflix_id_line(r)
+    if nfid_line:
         lines.append("")
-        lines.append(f"🍪 <code>{esc(c)}{'…' if len(cookie_str) > 1800 else ''}</code>")
+        lines.append("🍪")
+        lines.append(esc(nfid_line))
 
     pc_url = _pc_login_url(r)
     mob_url = _mob_login_url(r)
@@ -585,7 +595,7 @@ def format_hit(r: CheckResult) -> str:
 
     lines.extend([
         "",
-        "🔗 <b>Quick Login</b>",
+        "🔗 Quick Login",
         f'💻 PC: <a href="{esc_url(pc_url)}">Open PC Login</a>',
         f'📱 Phone: <a href="{esc_url(mob_url)}">Open Phone Login</a>',
         f'📺 TV: <a href="{esc_url(tv_url)}">Open TV Login</a>',
@@ -1650,7 +1660,7 @@ async def _run_tv(update, ctx, hits, code: str):
         success, message, email = await asyncio.to_thread(
             tv_activate,
             [(h.email, h.cookie) for h in hits],
-            code, None, None,
+            code,
         )
     finally:
         hb.cancel()
@@ -1762,7 +1772,7 @@ async def menu_settings(update, ctx):
         f"🔄 <b>Retries</b>: {ST.default_retries}\n"
         f"⏱ <b>Timeout/item</b>: {CHECK_TIMEOUT}s\n"
         f"📦 <b>Max cookies/job</b>: {MAX_COOKIES_PER_JOB}\n"
-        "🌐 <b>Proxy</b>: Disabled (Direct mode)\n\n"
+        "🌐 <b>Connection</b>: Direct (no proxy)\n\n"
         "────────────────────\n"
         "<b>Commands</b>\n"
         "<code>/threads N</code> — workers (max 30)\n"
