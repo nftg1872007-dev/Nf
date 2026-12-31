@@ -438,17 +438,29 @@ def _tv_login_url(r: CheckResult) -> str:
     return "https://www.netflix.com/tv"
 
 
-def _netflix_id_line(r: CheckResult) -> str:
-    """Return only NetflixId=... for clean card output."""
+def _cookie_copy_line(r: CheckResult) -> str:
+    """Return NetflixId (plus SecureNetflixId if needed) for tap-to-copy."""
     parsed = auto_parse_cookies(r.cookie or "")
     nfid = parsed.get("NetflixId", "")
+    snfid = parsed.get("SecureNetflixId", "")
     if not nfid:
         m = re.search(r"NetflixId=([^;\s]+)", r.cookie or "")
         if m:
             nfid = m.group(1)
     if not nfid:
         nfid = _nftoken_of(r)
-    return f"NetflixId={nfid}" if nfid else ""
+    if not nfid:
+        return ""
+
+    # Format A: self-contained NetflixId=v%3D3%26ct%3D...
+    if nfid.lower().startswith("v%3d") or nfid.lower().startswith("v=3"):
+        return f"NetflixId={nfid}"
+
+    # Format B: split cookies — keep SecureNetflixId so re-check doesn't 500
+    if snfid:
+        return f"NetflixId={nfid}; SecureNetflixId={snfid}"
+
+    return f"NetflixId={nfid}"
 
 
 def progress_text(job: CheckJob) -> str:
@@ -557,13 +569,11 @@ def format_hit(r: CheckResult) -> str:
     cd = country_label(r.country_code, r.country_name)
 
     lines = [
-        f"{icon} <b>{esc(r.status)}</b>  •  {badge}",
+        f"{icon} <b>{esc(r.status)}</b> · {badge}",
         "━━━━━━━━━━━━━━━━━━━━━━━━━━━",
         f"📧 {esc(unesc(r.email))}",
         f"🌍 {esc(cd)}",
     ]
-    if r.owner_name not in ("N/A", "", "Unknown"):
-        lines.append(f"👤 {esc(unesc(r.owner_name))}")
     if r.plan and r.plan not in ("UNKNOWN", "N/A", "Unknown"):
         lines.append(f"🎬 Plan: <b>{esc(r.plan)}</b>")
     if r.video_quality not in ("N/A", ""):
@@ -583,11 +593,11 @@ def format_hit(r: CheckResult) -> str:
     if r.member_status and r.member_status != "N/A":
         lines.append(f"📌 Status: {esc(r.member_status)}")
 
-    nfid_line = _netflix_id_line(r)
-    if nfid_line:
+    cookie_line = _cookie_copy_line(r)
+    if cookie_line:
         lines.append("")
         lines.append("🍪")
-        lines.append(esc(nfid_line))
+        lines.append(f"<code>{esc(cookie_line)}</code>")
 
     pc_url = _pc_login_url(r)
     mob_url = _mob_login_url(r)
@@ -1828,7 +1838,6 @@ async def handle_document(update, ctx):
             parse_mode=ParseMode.HTML,
         )
         return
-    joined = "\n\n".join(texts)
     cookies = []
     for t in texts:
         cookies.extend(extract_all_cookies_from_text(t))
