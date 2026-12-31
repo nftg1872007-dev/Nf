@@ -1,4 +1,4 @@
-"""checker.py — Netflix Checker v8.6: fixed nftoken generation (falcor + curl_cffi), proxy removed."""
+"""checker.py — Netflix Checker v8.5: fixed nftoken generation, clean parsing, proxy removed."""
 
 import contextlib
 import html
@@ -234,8 +234,7 @@ _LOCALIZED_MONTHS = {
     "agosto": "August", "settembre": "September", "ottobre": "October",
     "dicembre": "December",
     "januari": "January", "februari": "February", "maret": "March",
-    "mei": "May", "juni": "June", "juli": "July", "agustus": "August",
-    "oktober": "October", "desember": "December",
+    "mei": "May", "agustus": "August", "desember": "December",
     "ocak": "January", "şubat": "February", "mart": "March",
     "nisan": "April", "mayıs": "May", "haziran": "June",
     "temmuz": "July", "ağustos": "August", "eylül": "September",
@@ -290,7 +289,7 @@ def _normalize_plan_name(
     max_streams: str = "",
     extra_members: int = 0,
 ) -> str:
-    raw = (name or "").strip()
+    raw = html.unescape((name or "").strip())
     low = raw.lower()
     if raw in _BAD_PLAN_NAMES or low in _BAD_PLAN_NAMES:
         raw = ""
@@ -387,15 +386,14 @@ def _clean_price(s: str) -> str:
             s = s.encode("ascii").decode("unicode_escape")
         except Exception:
             pass
-    return s.replace("\u00a0", " ").replace("\xa0", " ").strip()
+    return html.unescape(s).replace("\u00a0", " ").replace("\xa0", " ").strip()
 
 
 def _parse_date(val) -> str:
     if not val:
         return ""
     s = str(val).strip().rstrip("Z")
-    s = _decode_js_hex(s).replace("&nbsp;", " ").strip()
-    s = html.unescape(s)
+    s = html.unescape(_decode_js_hex(s)).replace("&nbsp;", " ").strip()
     for loc, eng in _LOCALIZED_MONTHS.items():
         if loc.lower() in s.lower():
             s = re.sub(re.escape(loc), eng, s, flags=re.IGNORECASE)
@@ -710,36 +708,57 @@ def _extract_payment_info(html_text: str, react_ctx: dict) -> dict:
             if p2 and str(p2).strip():
                 partner = str(p2).strip()
 
+        # If "partner"/"display" is just a 4-digit card tail, treat as last_four
+        if partner and str(partner).strip().isdigit() and len(str(partner).strip()) <= 4:
+            last_four = last_four or str(partner).strip()
+            partner = None
+        if display_text and str(display_text).strip().isdigit() and len(str(display_text).strip()) <= 4:
+            last_four = last_four or str(display_text).strip()
+            display_text = None
+        if card_type and str(card_type).strip().isdigit() and len(str(card_type).strip()) <= 4:
+            last_four = last_four or str(card_type).strip()
+            card_type = None
+
         parts = []
         if partner and str(partner).strip():
-            partner_s = html.unescape(str(partner).strip())
-            result["partner_name"] = partner_s
-            result["card_type"] = partner_s
-            parts.append(partner_s)
-        elif display_text and str(display_text).strip():
-            dt = html.unescape(str(display_text).strip())
-            result["card_type"] = dt
-            parts.append(dt)
+            p = html.unescape(str(partner).strip())
+            result["partner_name"] = p
+            result["card_type"] = p
+            parts.append(p)
         elif card_type:
             ct = html.unescape(str(card_type).strip())
             cu = ct.upper()
             if cu in ("CC", "CREDIT_CARD", "CREDITCARD", "CREDIT CARD"):
-                ct_label = "Credit Card"
+                label = "Credit Card"
             elif len(ct) <= 10:
-                ct_label = cu
+                label = cu
             else:
-                ct_label = ct.title()
-            result["card_type"] = ct_label
-            parts.append(ct_label)
+                label = ct.title()
+            result["card_type"] = label
+            parts.append(label)
             if last_four:
                 result["card_last4"] = str(last_four)
                 parts.append(f"···· {last_four}")
-        elif alt_method:
+        elif display_text and str(display_text).strip():
+            dt = html.unescape(str(display_text).strip())
+            result["card_type"] = dt
+            parts.append(dt)
+            if last_four:
+                result["card_last4"] = str(last_four)
+                parts.append(f"···· {last_four}")
+        elif alt_method and str(alt_method).strip():
             am = html.unescape(str(alt_method).strip())
             result["card_type"] = am
             parts.append(am)
+            if last_four:
+                result["card_last4"] = str(last_four)
+                parts.append(f"···· {last_four}")
+        elif last_four:
+            result["card_type"] = "Credit Card"
+            result["card_last4"] = str(last_four)
+            parts.append(f"Credit Card ···· {last_four}")
 
-        result["payment"] = " ".join(parts) if parts else ""
+        result["payment"] = html.unescape(" ".join(parts)) if parts else ""
     return result
 
 
@@ -747,7 +766,7 @@ def _extract_profiles_list(html_text: str, react_ctx: dict):
     decoded = _decode_js_hex(html_text)
     names = []
     seen = set()
-    for m in re.finditer(r'"profileName"\s*:\s*"([^"]{1,60})"', decoded):
+    for m in re.finditer(r'"profileName"\s*:\s*"([^"]{1,80})"', decoded):
         name = html.unescape(m.group(1).strip())
         if name and name not in seen:
             seen.add(name)
@@ -909,17 +928,18 @@ def auto_parse_cookies(text: str) -> dict:
             line = line.strip()
             if "=" in line and "\t" not in line:
                 name, _, value = line.partition("=")
-                if name.strip() and len(name.strip()) < 80:
-                    nl_cookies[name.strip()] = value.strip()
+                name = name.strip()
+                if name and len(name) < 80 and name not in ("🍪",):
+                    nl_cookies[name] = value.strip()
         if nl_cookies and any(k in nl_cookies for k in _SESSION_KEYS):
             return nl_cookies
     res = parse_header_cookies(text)
-    if res:
+    if res and any(k in res for k in _SESSION_KEYS):
         return res
     m = re.search(r'NetflixId["\s:=]+([^\s;"\',]{15,})', text)
     if m:
         return {"NetflixId": m.group(1)}
-    return {}
+    return res or {}
 
 
 def format_clean_cookie(cookie_text: str) -> str:
@@ -1419,7 +1439,7 @@ def _extract_all_details(html_text: str, combo_meta: dict, resp_headers: dict):
 
     plan_name = _normalize_plan_name(raw_plan_name, quality, max_streams, extra_members)
     if plan_name == "Unknown":
-        pl = (raw_plan_name or "").lower()
+        pl = html.unescape(raw_plan_name or "").lower()
         if "premium" in pl:
             plan_name = "Premium"
         elif "standard" in pl:
@@ -1504,15 +1524,14 @@ def _extract_all_details(html_text: str, combo_meta: dict, resp_headers: dict):
         price = "N/A"
 
     card_display = pay_info.get("payment") or "N/A"
-    if card_display and card_display != "N/A":
-        card_display = html.unescape(card_display)
+    if card_display:
+        card_display = html.unescape(str(card_display))
 
     owner_name = "N/A"
     if userinfo.get("firstName"):
         owner_name = " ".join(
             x for x in (userinfo.get("firstName"), userinfo.get("lastName")) if x
         )
-    if owner_name and owner_name != "N/A":
         owner_name = html.unescape(owner_name)
 
     pnames = [html.unescape(x) for x in pnames]
@@ -1606,9 +1625,14 @@ def check_cookie_logic(cookie_text: str) -> CheckResult:
                 cookie=clean_cookie_str,
             )
         if r.status_code != 200:
+            hint = ""
+            if r.status_code == 500:
+                nf = str(cookies.get("NetflixId", ""))
+                if nf and not nf.lower().startswith("v%3d") and "SecureNetflixId" not in cookies:
+                    hint = " (missing SecureNetflixId)"
             return CheckResult(
                 status="ERROR",
-                msg=f"HTTP {r.status_code}",
+                msg=f"HTTP {r.status_code}{hint}",
                 cookie=clean_cookie_str,
             )
 
