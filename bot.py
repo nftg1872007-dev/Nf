@@ -94,17 +94,46 @@ def init_users_db() -> None:
             conn = sqlite3.connect(DB_PATH, timeout=15)
             conn.execute(
                 """CREATE TABLE IF NOT EXISTS bot_users (
-                       user_id    INTEGER PRIMARY KEY,
-                       username   TEXT,
-                       first_name TEXT,
-                       last_name  TEXT,
-                       last_seen  TEXT
+                       user_id         INTEGER PRIMARY KEY,
+                       username        TEXT,
+                       first_name      TEXT,
+                       last_name       TEXT,
+                       last_seen       TEXT,
+                       cookies_checked INTEGER DEFAULT 0
                    )"""
             )
+            # safe migration for older DBs
+            existing = {r[1] for r in conn.execute("PRAGMA table_info(bot_users)")}
+            if "cookies_checked" not in existing:
+                try:
+                    conn.execute(
+                        "ALTER TABLE bot_users ADD COLUMN cookies_checked INTEGER DEFAULT 0"
+                    )
+                except Exception:
+                    pass
             conn.commit()
             conn.close()
         except Exception as exc:
             log.warning("init_users_db failed: %s", exc)
+
+
+def add_cookies_checked(user_id: int, count: int) -> None:
+    """Increment the per-user counter of cookies checked."""
+    if not user_id or not count or count <= 0:
+        return
+    with _USER_DB_LOCK:
+        try:
+            conn = sqlite3.connect(DB_PATH, timeout=15)
+            conn.execute(
+                "UPDATE bot_users "
+                "SET cookies_checked = COALESCE(cookies_checked, 0) + ? "
+                "WHERE user_id = ?",
+                (int(count), int(user_id)),
+            )
+            conn.commit()
+            conn.close()
+        except Exception as exc:
+            log.warning("add_cookies_checked failed: %s", exc)
 
 
 def track_user(user) -> bool:
@@ -159,7 +188,10 @@ def _stats_snapshot() -> dict:
     cut_7d = (now - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
     cut_30d = (now - timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
 
-    out = {"total": 0, "d1": 0, "d7": 0, "d30": 0, "recent": []}
+    out = {
+        "total": 0, "d1": 0, "d7": 0, "d30": 0,
+        "recent": [], "total_cookies": 0,
+    }
     with _USER_DB_LOCK:
         try:
             conn = sqlite3.connect(DB_PATH, timeout=15)
@@ -172,8 +204,11 @@ def _stats_snapshot() -> dict:
             out["d7"] = cur.fetchone()[0]
             cur.execute("SELECT COUNT(*) FROM bot_users WHERE last_seen >= ?", (cut_30d,))
             out["d30"] = cur.fetchone()[0]
+            cur.execute("SELECT COALESCE(SUM(cookies_checked), 0) FROM bot_users")
+            out["total_cookies"] = int(cur.fetchone()[0] or 0)
             cur.execute(
-                "SELECT user_id, username, first_name, last_name, last_seen "
+                "SELECT user_id, username, first_name, last_name, last_seen, "
+                "       COALESCE(cookies_checked, 0) "
                 "FROM bot_users ORDER BY last_seen DESC LIMIT 10"
             )
             out["recent"] = cur.fetchall()
@@ -181,6 +216,21 @@ def _stats_snapshot() -> dict:
         except Exception as exc:
             log.warning("_stats_snapshot failed: %s", exc)
     return out
+
+
+def get_user_cookies_checked(user_id: int) -> int:
+    with _USER_DB_LOCK:
+        try:
+            conn = sqlite3.connect(DB_PATH, timeout=15)
+            row = conn.execute(
+                "SELECT COALESCE(cookies_checked, 0) FROM bot_users WHERE user_id = ?",
+                (int(user_id),),
+            ).fetchone()
+            conn.close()
+            return int(row[0]) if row else 0
+        except Exception as exc:
+            log.warning("get_user_cookies_checked failed: %s", exc)
+            return 0
 
 
 # ==================== MENU ====================
@@ -256,6 +306,7 @@ class CheckJob:
     cookies: list
     threads: int
     retries: int
+    user_id: int = 0
     mode: str = "single"
     bulk_file: bool = False
     stop: threading.Event = field(default_factory=threading.Event)
@@ -452,11 +503,9 @@ def _cookie_copy_line(r: CheckResult) -> str:
     if not nfid:
         return ""
 
-    # Format A: self-contained NetflixId=v%3D3%26ct%3D...
     if nfid.lower().startswith("v%3d") or nfid.lower().startswith("v=3"):
         return f"NetflixId={nfid}"
 
-    # Format B: split cookies — keep SecureNetflixId so re-check doesn't 500
     if snfid:
         return f"NetflixId={nfid}; SecureNetflixId={snfid}"
 
@@ -876,6 +925,10 @@ async def _run_job(bot, job: CheckJob):
         reporter.cancel()
         with contextlib.suppress(BaseException):
             await reporter
+        # Record cookies checked for /stats (only cookies that produced a result)
+        if job.user_id and job.checked > 0:
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(add_cookies_checked, job.user_id, job.checked)
 
     ST.last_job[job.chat_id] = job
     ST.jobs_by_no[job.job_no] = job
@@ -1001,6 +1054,7 @@ async def launch_job(update, ctx, cookies, mode="single", bulk_file=False):
         cookies=cookies,
         threads=max(1, min(ST.default_threads, MAX_THREADS)),
         retries=max(1, min(ST.default_retries, 3)),
+        user_id=(update.effective_user.id if update.effective_user else 0),
         mode=mode,
         bulk_file=bulk_file,
         job_no=job_no,
@@ -1193,10 +1247,14 @@ async def cmd_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     s = _stats_snapshot()
+    my_count = get_user_cookies_checked(u.id)
+
     lines = [
         "📊 <b>Bot Usage Statistics</b>",
         "────────────────────",
         f"👥 Total unique users: <b>{s['total']}</b>",
+        f"🍪 Total cookies checked: <b>{s['total_cookies']}</b>",
+        f"🍪 Your cookies checked: <b>{my_count}</b>",
         f"🟢 Active last 24h: <b>{s['d1']}</b>",
         f"🟢 Active last 7 days: <b>{s['d7']}</b>",
         f"🟢 Active last 30 days: <b>{s['d30']}</b>",
@@ -1205,12 +1263,12 @@ async def cmd_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if s["recent"]:
         lines.append("")
         lines.append("🕒 <b>Last 10 users</b>")
-        for uid, username, first_name, last_name, last_seen in s["recent"]:
+        for uid, username, first_name, last_name, last_seen, checked in s["recent"]:
             uname = f"@{esc(username)}" if username else "—"
             name = " ".join(x for x in (first_name, last_name) if x).strip() or "Unknown"
             lines.append(
                 f"• <code>{uid}</code> · {uname} · {esc(name[:30])} · "
-                f"<i>{esc(last_seen or '')}</i>"
+                f"🍪 <b>{int(checked or 0)}</b> · <i>{esc(last_seen or '')}</i>"
             )
     else:
         lines.append("")
